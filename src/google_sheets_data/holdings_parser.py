@@ -1,13 +1,9 @@
-import logging
 from decimal import Decimal, InvalidOperation
 
 from .config import GoogleSheetsConfig
 from .fetcher import GoogleSheetsFetcher
 from .row_dto import GoogleSheetsRowDTO
 
-
-logger = logging.getLogger(__name__)
-logger.setLevel(logging.DEBUG)
 
 class AssetAttributes:
     """Column names expected in each worksheet asset block."""
@@ -38,50 +34,86 @@ class GoogleSheetsHoldingParser:
 
         Worksheets are expected to contain portfolio totals at index 1, column headers
         at index 2, and asset rows from index 3 onward. Rows without an asset name are
-        skipped, and invalid quantities are converted to ``Decimal("0")``.
+        skipped, and invalid quantities are converted to zero.
 
-        Returns:
-            list[GoogleSheetsRowDTO]: Parsed holdings from all configured worksheets.
+        Raises:
+            ValueError: A worksheet is missing required rows, names, or headers.
         """
         dtos: list[GoogleSheetsRowDTO] = []
         for worksheet in self.config.worksheets:
             raw_data = GoogleSheetsFetcher(self.config.credentials_path, self.config.spreadsheet_id).fetch_worksheet(worksheet)
-            header_row = raw_data[2]
-            portfolios = self.get_portfolios(raw_data[1])
-            logger.debug(f"Found portfolios: {portfolios} in worksheet: {worksheet}")
+            if len(raw_data) < 2:
+                raise ValueError(f"Worksheet {worksheet!r}, row 2: missing portfolio totals row")
+            if len(raw_data) < 3:
+                raise ValueError(f"Worksheet {worksheet!r}, row 3: missing asset header row")
 
-            step = len(header_row) // len(portfolios)
-            portfolio_header = header_row[:step]
-
-            column_mapping = {col.strip(): i for i, col in enumerate(portfolio_header) if col.strip() in [AssetAttributes.NAME, AssetAttributes.TICKER, AssetAttributes.CURRENCY, AssetAttributes.QUANTITY]}
-
+            blocks = self._portfolio_layout(worksheet, raw_data[1], raw_data[2])
             for row in raw_data[3:]:
-                row_dtos = self.parse_row(worksheet, row, portfolios, step, column_mapping)
-                for dto in row_dtos:
-                    dtos.append(dto)
+                for start, end, portfolio, columns in blocks:
+                    dtos.extend(self.parse_row(worksheet, row[start:end], [portfolio], end - start, columns))
 
         return dtos
 
     @staticmethod
+    def _portfolio_starts(totals: list[str]) -> list[int]:
+        """Find portfolio starts using the name after each total label and value."""
+        starts = [0]
+        for index, cell in enumerate(totals):
+            if index != starts[-1] and cell == "Total Value":
+                starts.append(index + 2)
+        return starts
+
+    @staticmethod
     def get_portfolios(raw_data: list[str]) -> list[str]:
-        """Extract portfolio names from a worksheet totals row.
-
-        Args:
-            raw_data: Cells from the row containing portfolio totals and names.
-
-        Returns:
-            list[str]: Portfolio names inferred from the row.
-        """
-        portfolios = []
-        portfolios.append(raw_data[0])
-        for index, element in enumerate(raw_data):
-            try:
-                if element == "Total Value":
-                    if index < len(raw_data) - 2 and raw_data[index + 2]:
-                        portfolios.append(raw_data[index + 2])
-            except InvalidOperation:
-                logger.debug(f"Failed to parse {element}")
+        """Extract the portfolio names present in a worksheet totals row."""
+        portfolios = [raw_data[0]]
+        for start in GoogleSheetsHoldingParser._portfolio_starts(raw_data)[1:]:
+            if start < len(raw_data) and raw_data[start]:
+                portfolios.append(raw_data[start])
         return portfolios
+
+    def _portfolio_layout(
+        self, worksheet: str, totals: list[str], header_row: list[str]
+    ) -> list[tuple[int, int, str, dict[str, int]]]:
+        required = (AssetAttributes.NAME, AssetAttributes.QUANTITY)
+        known_headers = (*required, AssetAttributes.TICKER, AssetAttributes.CURRENCY)
+        headers = []
+        for index, cell in enumerate(header_row):
+            if not isinstance(cell, str):
+                raise ValueError(f"Worksheet {worksheet!r}, row 3, column {index + 1}: expected a text header")
+            headers.append(cell.strip())
+
+        starts = self._portfolio_starts(totals)
+        if len(starts) > 1:
+            previous, start = starts[-2:]
+            name = totals[start] if start < len(totals) else ""
+            prior_columns = set(headers[previous:start]).intersection(known_headers)
+            # A blank slot after the final total can sit inside the same block.
+            # A populated name or a repeated header indicates another block.
+            if not (isinstance(name, str) and name.strip()) and prior_columns.isdisjoint(headers[start:]):
+                starts.pop()
+
+        blocks = []
+        for start, end in zip(starts, [*starts[1:], len(headers)]):
+            portfolio = totals[start] if start < len(totals) else ""
+            if not isinstance(portfolio, str) or not portfolio.strip():
+                raise ValueError(f"Worksheet {worksheet!r}, row 2, column {start + 1}: missing portfolio name")
+
+            columns = {}
+            for offset, name in enumerate(headers[start:end]):
+                if name in known_headers:
+                    if name in columns:
+                        raise ValueError(
+                            f"Worksheet {worksheet!r}, row 3, column {start + offset + 1}: duplicate {name} header"
+                        )
+                    columns[name] = offset
+
+            for name in required:
+                if name not in columns:
+                    raise ValueError(f"Worksheet {worksheet!r}, row 3, column {start + 1}: missing {name} header")
+            blocks.append((start, end, portfolio, columns))
+
+        return blocks
 
     def parse_row(self, worksheet: str, row: list[str], portfolios: list[str], step: int, column_mapping: dict[str, int],) -> list[GoogleSheetsRowDTO]:
         """Parse one worksheet row into one DTO per populated portfolio block.
