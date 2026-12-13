@@ -84,16 +84,14 @@ class GoogleSheetsHoldingParser:
             headers.append(cell.strip())
 
         starts = self._portfolio_starts(totals)
-        last_header = max((index for index, name in enumerate(headers) if name in known_headers), default=0)
-
-        # A final Total Value marker can be followed by padded blank cells.
-        # Keep candidates through the last named portfolio or recognized header.
-        while len(starts) > 1:
-            start = starts[-1]
+        if len(starts) > 1:
+            previous, start = starts[-2:]
             name = totals[start] if start < len(totals) else ""
-            if start <= last_header or (isinstance(name, str) and name.strip()):
-                break
-            starts.pop()
+            prior_columns = set(headers[previous:start]).intersection(known_headers)
+            # A blank slot after the final total can sit inside the same block.
+            # A populated name or a repeated header indicates another block.
+            if not (isinstance(name, str) and name.strip()) and prior_columns.isdisjoint(headers[start:]):
+                starts.pop()
 
         blocks = []
         for start, end in zip(starts, [*starts[1:], len(headers)]):

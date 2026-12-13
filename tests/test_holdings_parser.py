@@ -124,6 +124,8 @@ def test_missing_sheet_rows_report_worksheet_and_position(rows, position):
         ([], HEADERS, "row 2, column 1"),
         (["  "], HEADERS, "row 2, column 1"),
         (TOTALS + ["", "", "Total Value", "4"], HEADERS * 2, "row 2, column 5"),
+        (TOTALS, HEADERS * 2, "row 2, column 5"),
+        (TOTALS + ["", "", "Total Value", "4"], HEADERS + ["Notes"], "row 2, column 5"),
         (TOTALS, ["Ticker", "Currency", "Quantity"], "row 3, column 1"),
         (TOTALS, ["Name", "Ticker", "Currency", ""], "row 3, column 1"),
         (TWO_TOTALS, HEADERS + ["Name", "Ticker", "Currency", ""], "row 3, column 5"),
@@ -180,3 +182,32 @@ def test_optional_trailing_block_and_quantity_padding_are_equivalent():
     holdings = _parse_sheet(TWO_TOTALS, HEADERS * 2, named_second_without_quantity)
     assert holdings == _parse_sheet(TWO_TOTALS, HEADERS * 2, named_second_without_quantity + [""])
     assert [dto.quantity for dto in holdings] == [Decimal("17"), Decimal("0")]
+
+
+@pytest.mark.parametrize(
+    "totals, headers, row",
+    [
+        (["Sample A", "Total Value", "17"], HEADERS, STOCK + ["17"]),
+        (["Sample A", "Total Value", "17", ""], HEADERS, STOCK + ["17"]),
+        (
+            ["Sample A", "Total Value", "17", "", ""],
+            ["Ticker", "Currency", "Quantity", "Name", ""],
+            ["FIC", "USD", "17", "Fictional stock", ""],
+        ),
+    ],
+)
+def test_single_portfolio_can_have_columns_after_its_total(totals, headers, row):
+    holding, = _parse_sheet(totals, headers, row)
+
+    assert (holding.portfolio_name, holding.name, holding.ticker, holding.currency, holding.quantity) == (
+        "Sample A", "Fictional stock", "FIC", "USD", Decimal("17")
+    )
+
+
+def test_last_named_portfolio_can_have_columns_after_its_total():
+    totals = TOTALS + ["Sample B", "Total Value", "4", ""]
+    holdings = _parse_sheet(totals, HEADERS * 2, STOCK + ["17", "Fictional bond", "BND", "USD", "4"])
+
+    assert [(holding.portfolio_name, holding.quantity) for holding in holdings] == [
+        ("Sample A", Decimal("17")), ("Sample B", Decimal("4"))
+    ]
